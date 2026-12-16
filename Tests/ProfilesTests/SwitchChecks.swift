@@ -13,6 +13,7 @@ private final class CopyDock: DockBackend {
     var beforeWrite: (() throws -> Void)?
     var staleReads: Set<Int> = []
     var oldSnapshot: Data?
+    var outgoingPins: Data? { oldSnapshot }
     var readsAfterWrite = 0
 
     init(_ data: Data) { self.data = data }
@@ -66,11 +67,29 @@ private func temporaryStore(_ data: Data, run: (URL, inout ProfileStore, CopyDoc
     try run(file, &store, CopyDock(data))
 }
 
+// Model detection lag independently of machine load and actual Dock launch time.
+func checkDockPolling() throws {
+    var poll = Duration.zero
+    var worst = Duration.zero
+    for ms in 0...1000 {
+        let ready = Duration.milliseconds(ms)
+        if poll < ready {
+            poll += .seconds(dockPollInterval(elapsed: poll))
+        }
+        try check(poll >= ready)
+        worst = max(worst, poll - ready)
+    }
+    try check(worst <= .milliseconds(25))
+    try check(dockPollInterval(elapsed: .seconds(1)) == 0.1)
+}
+
 func checkSwitches(_ data: Data) throws {
     try temporaryStore(data) { file, store, dock in
         let initial = store.profiles
+        var timings = [Duration]()
         for index in 1...100 {
-            try store.toggle(using: dock)
+            let elapsed = try ContinuousClock().measure { try store.toggle(using: dock) }
+            timings.append(elapsed)
             let expected: ProfileID = index.isMultiple(of: 2) ? .personal : .work
             let reopened = try ProfileStore(file: file, currentDock: { throw Fault.write })
             try check(reopened.profiles.active == expected)
@@ -79,7 +98,54 @@ func checkSwitches(_ data: Data) throws {
         }
         try check(try NSDictionary(dictionary: dictionary(data)).isEqual(to: dictionary(dock.data)))
         print("100 simulated switches passed, \(initial.personal.apps.count) pins")
+        timings.sort()
+        print("Simulated toggle (no Dock restart): median \((timings[49] + timings[50]) / 2), p95 \(timings[94])")
     }
+}
+
+func checkTileCache() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let app = dir.appendingPathComponent("Second.app", isDirectory: true)
+    try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let root = try dictionary(sampleDock())
+    guard var tiles = root["persistent-apps"] as? [[String: Any]],
+          var info = tiles[1]["tile-data"] as? [String: Any] else { throw ProfileError.invalidProfile }
+    info["book"] = try app.bookmarkData()
+    info["file-data"] = ["_CFURLString": app.absoluteString]
+    tiles[1]["tile-data"] = info
+    tiles[0]["GUID"] = 41
+    tiles[1]["GUID"] = 42
+    let source = try PropertyListSerialization.data(fromPropertyList: ["persistent-apps": tiles],
+                                                     format: .binary, options: 0)
+    let dock = CopyDock(source)
+    let file = dir.appendingPathComponent("profiles.json")
+    var store = try ProfileStore(file: file, currentDock: dock.snapshot)
+    var draft = store.profiles
+    draft.work.apps.removeLast()
+    try store.save(draft)
+    try store.toggle(using: dock)
+    let short = dock.data
+    try store.toggle(using: dock)
+    try check(try NSDictionary(dictionary: dictionary(source)).isEqual(to: dictionary(dock.data)))
+
+    // Saving clears the cache, so the next return must build a minimal tile.
+    try store.toggle(using: dock)
+    try store.save(store.profiles)
+    try store.toggle(using: dock)
+    let minimal = dock.data
+    try check(try PinnedApp.readDock(minimal) == draft.personal.apps)
+    try check(try !NSDictionary(dictionary: dictionary(source)).isEqual(to: dictionary(minimal)))
+    var reads = 0
+    let settled = try SystemDock.settledSnapshot(expecting: draft.personal.apps) {
+        reads += 1
+        return reads == 1 ? minimal : source
+    }
+    try check(reads == 2 && settled == source)
+    try expectError(SwitchError.self) {
+        try SystemDock.settledSnapshot(expecting: draft.personal.apps) { short }
+    }
+    print("Tile reuse, cache invalidation and metadata checks passed")
 }
 
 func checkFailures() throws {

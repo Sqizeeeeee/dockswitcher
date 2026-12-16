@@ -94,6 +94,8 @@ struct ProfileChecks {
         let snapshot = try CommandLine.arguments.dropFirst().first.map {
             try Data(contentsOf: URL(fileURLWithPath: $0))
         } ?? sampleDock()
+        try checkDockPolling()
+        try checkTileCache()
         try checkSwitches(snapshot)
         try checkFailures()
         try checkPreferences(snapshot)

@@ -89,6 +89,8 @@ public struct Profiles: Sendable, Codable, Equatable {
 public struct ProfileStore: Sendable {
     private let file: URL
     private var original: Data?
+    // One verified outgoing list suffices for two profiles. Never persisted.
+    var previousTiles: Data?
     public private(set) var profiles: Profiles
 
     public init(file: URL, currentDock: () throws -> Data) throws {
@@ -108,6 +110,7 @@ public struct ProfileStore: Sendable {
         let lock = try acquireLock()
         defer { close(lock) }
         try persist(draft)
+        previousTiles = nil
     }
 
     // Lock a stable sidecar because atomic writes replace the JSON file's inode.

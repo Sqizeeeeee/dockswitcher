@@ -50,6 +50,90 @@ func checkPreferences(_ data: Data) throws {
     try check(try Data(contentsOf: backup) == firstBackup)
     let saved = defaults.persistentDomain(forName: domain)
     try check(saved?["autohide"] as? Bool == true && saved?["tilesize"] as? Int == 43)
+    // Simulate the old process publishing its shorter list during restart.
+    var shortened = store.profiles
+    shortened.personal.apps.removeLast(min(6, original.count - 1))
+    try store.save(shortened)
+    try store.toggle(using: dock)
+    let beforeReturn = store.profiles
+    let shortSnapshot = try dock.snapshot()
+    let shorter = try PropertyListSerialization.propertyList(from: shortSnapshot, format: nil)
+    guard let oldTiles = (shorter as? [String: Any])?["persistent-apps"] as? [[String: Any]]
+    else { throw DockFailure.preferences }
+    var restarts = 0
+    let reverting = SystemDock(domain: domain, backup: backup, refresh: {
+        restarts += 1
+        try check(try PinnedApp.readDock(dock.snapshot()) == original)
+        CFPreferencesSetValue("persistent-apps" as CFString, oldTiles as CFArray, domain as CFString,
+                              kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        try check(CFPreferencesSynchronize(domain as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost))
+    }, ready: {}, resolve: { $0 })
+    do {
+        try store.restoreOriginal(firstBackup, using: reverting)
+        try check(false)
+    } catch SwitchError.mismatch(let stage, let detail) {
+        try check(stage == "после запуска Dock" && restarts == 1)
+        print("Simulated reversion: \(detail)")
+    }
+    try check(store.profiles == beforeReturn)
+    try check(try PinnedApp.readDock(dock.snapshot()) == shortened.personal.apps)
+    // The disk never catches up. Only the rollback to the short list may restart.
+    var rollbackRestarts = 0
+    let stuck = SystemDock(domain: domain, backup: backup, refresh: {
+        try check(try PinnedApp.readDock(dock.snapshot()) == shortened.personal.apps)
+        rollbackRestarts += 1
+    }, ready: {}, resolve: { $0 }, persistedSnapshot: { shortSnapshot })
+    do {
+        try store.restoreOriginal(firstBackup, using: stuck)
+        try check(false)
+    } catch SwitchError.mismatch(let stage, _) {
+        try check(stage.contains("в файле") && rollbackRestarts == 1)
+    }
+    try check(store.profiles == beforeReturn)
+    // A competing writer restores the previous order with a new tile property.
+    // CFPreferences and disk temporarily disagree despite matching pin identities.
+    var changedTiles = oldTiles
+    changedTiles[0]["test-marker"] = "external"
+    var overwritten = false
+    var unexpectedRestarts = 0
+    let competing = SystemDock(domain: domain, backup: backup, refresh: {
+        unexpectedRestarts += 1
+    }, ready: {}, resolve: { $0 }, persistedSnapshot: {
+        if !overwritten, try PinnedApp.readDock(dock.snapshot()) == original {
+            overwritten = true
+            CFPreferencesSetValue("persistent-apps" as CFString, changedTiles as CFArray, domain as CFString,
+                                  kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+            try check(CFPreferencesSynchronize(domain as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost))
+        }
+        return shortSnapshot
+    })
+    try expectError(SwitchError.self) { try store.restoreOriginal(firstBackup, using: competing) }
+    try check(overwritten && unexpectedRestarts == 0 && store.profiles == beforeReturn)
+    let afterConflict = try PropertyListSerialization.propertyList(from: dock.snapshot(), format: nil)
+    let remaining = (afterConflict as? [String: Any])?["persistent-apps"] as? [[String: Any]]
+    try check(remaining?.first?["test-marker"] as? String == "external")
+    print("Pre-restart external changes preserved")
+    // Two stale disk reads after CFPreferences has already accepted the target.
+    var stale = 2
+    var launches = 0
+    let delayed = SystemDock(domain: domain, backup: backup, refresh: {
+        try check(stale == 0)
+        launches += 1
+    }, ready: {}, resolve: { $0 }, persistedSnapshot: {
+        let current = try dock.snapshot()
+        if try PinnedApp.readDock(current) == original && stale > 0 {
+            stale -= 1
+            return shortSnapshot
+        }
+        return current
+    })
+    try store.toggle(using: delayed)
+    try check(launches == 1 && store.profiles.active == .work)
+    try check(try PinnedApp.readDock(dock.snapshot()) == original)
+    print("Delayed and stalled disk persistence checks passed")
+    var reset = store.profiles
+    reset.personal.apps = original
+    try store.save(reset)
     var expanded = store.profiles
     expanded.personal.apps.append(PinnedApp(id: "test.extra", name: "Extra",
                                             url: URL(fileURLWithPath: "/Applications/Extra.app")))

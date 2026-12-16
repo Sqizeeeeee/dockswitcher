@@ -29,6 +29,7 @@ public enum SwitchError: LocalizedError, Equatable {
 // A backend can only replace pinned tiles. It must compare the expected list
 // before writing and wait for readiness before returning from verifyReady().
 public protocol DockBackend: AnyObject {
+    var outgoingPins: Data? { get }
     func snapshot() throws -> Data
     func resolve(_ app: PinnedApp) throws -> PinnedApp
     func replacePins(_ pins: Data, expecting: [PinnedApp]) throws
@@ -37,6 +38,8 @@ public protocol DockBackend: AnyObject {
 }
 
 extension DockBackend {
+    public var outgoingPins: Data? { nil }
+
     public func verifyPins(_ expected: [PinnedApp]) throws {
         try waitForPins(expected, stage: "после запуска Dock")
     }
@@ -100,6 +103,14 @@ public struct DockPins {
         tiles = list
     }
 
+    // The minimal tiles made in replacing(with:) acquire metadata after launch.
+    var hasUnresolvedTiles: Bool {
+        tiles.contains { tile in
+            guard tile["GUID"] == nil, let data = tile["tile-data"] as? [String: Any] else { return false }
+            return data.count == 3 && data["book"] == nil
+        }
+    }
+
     public func encoded() throws -> Data {
         try Self.encode(tiles)
     }
@@ -109,10 +120,27 @@ public struct DockPins {
                                            format: .binary, options: 0)
     }
 
-    func replacing(with target: [PinnedApp]) throws -> Data {
+    private static func bookmarkMatches(_ book: Data, _ expected: URL) -> Bool {
+        var stale = false
+        let url = try? URL(resolvingBookmarkData: book, options: [.withoutUI, .withoutMounting],
+                           relativeTo: nil, bookmarkDataIsStale: &stale)
+        return !stale && url?.standardizedFileURL.path == expected.standardizedFileURL.path
+    }
+
+    func replacing(with target: [PinnedApp], cached: DockPins? = nil) throws -> Data {
+        var used = Set(tiles.compactMap { $0["GUID"] as? NSNumber })
         let list: [[String: Any]] = target.map { app in
             if let index = apps.firstIndex(where: { $0.id == app.id && $0.url == app.url }) {
                 return tiles[index]
+            }
+            // Prefer live tiles. Only bring back complete system-produced entries
+            // for the same installation, and never duplicate a Dock identifier.
+            if let cached, let i = cached.apps.firstIndex(of: app),
+               let info = cached.tiles[i]["tile-data"] as? [String: Any],
+               let book = info["book"] as? Data, !book.isEmpty,
+               Self.bookmarkMatches(book, app.url),
+               (cached.tiles[i]["GUID"] as? NSNumber).map({ used.insert($0).inserted }) ?? true {
+                return cached.tiles[i]
             }
             return ["tile-type": "file-tile", "tile-data": [
                 "bundle-identifier": app.id, "file-label": app.name,
@@ -162,7 +190,10 @@ extension ProfileStore {
         next[destination].apps = target
         try next.validate()
         next.selected = destination
-        try apply(current: current, replacement: current.replacing(with: target), next: next, dock: dock)
+        let cached = try previousTiles.map { try DockPins(snapshot: $0) }
+        let replacement = try current.replacing(with: target, cached: cached)
+        try apply(current: current, replacement: replacement, next: next, dock: dock)
+        if !current.apps.samePins(as: target) { previousTiles = dock.outgoingPins }
     }
 
     public mutating func restoreOriginal(_ data: Data, using dock: DockBackend) throws {
@@ -176,6 +207,7 @@ extension ProfileStore {
             guard try dock.resolve(app).url == app.url else { throw SwitchError.unavailable(app.name) }
         }
         try apply(current: current, replacement: original.encoded(), next: profiles, dock: dock)
+        previousTiles = nil
     }
 
     private mutating func apply(current: DockPins, replacement: Data, next: Profiles,
