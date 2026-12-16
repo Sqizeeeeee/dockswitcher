@@ -1,4 +1,4 @@
 state.txt
-
-
+.local-backups/
+.build/
 *.DS_Store
